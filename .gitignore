@@ -2,3 +2,4 @@
 archivado/
 __pycache__/
 *.pyc
+aplicacion.log

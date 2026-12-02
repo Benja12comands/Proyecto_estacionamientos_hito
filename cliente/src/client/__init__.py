@@ -1,5 +1,3 @@
-
-
 import json
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -29,6 +27,7 @@ class PantallaReserva(Screen):
         self.modo_usuario = modo 
         self.data_usuario = info_usuario or {}
         self.info_estacionamientos = []
+        self.fecha_actual = ""
         self.ingresos_data = "Cargando..."
         self.raw_dates = self._generar_semana(7)
 
@@ -86,6 +85,10 @@ class PantallaReserva(Screen):
             SelectionList(id="schedule_selection"),
             Button("Confirmar reserva" if self.modo_usuario != "admin" else "Aplicar estado a selección", 
                    variant="success", id="action_btn", disabled=True),
+        ]) # type: ignore
+        if self.modo_usuario != "admin":
+            widgets.append(Button("Cancelar mi reserva", variant="warning", id="cancel_btn", disabled=True))
+        widgets.extend([
             Button("Log out", variant="error", id="logout_btn"),
         ]) # type: ignore
 
@@ -118,6 +121,9 @@ class PantallaReserva(Screen):
                     data = response.json()
                     #TODO: get per parking if not Soy Admin
                     # $600 ya que por minuto es $20, $20 * 30m = 600$bloque
+                    # El servidor entrega el monto con el tope diario aplicado
+                    if isinstance(data, dict) and "ingresos_clp" in data:
+                        return f"${data['ingresos_clp']:,} CLP".replace(",", ".")
                     return data.get("bloques_totales", data) * 600 if isinstance(data, dict) else str(data)
         except Exception:
             pass
@@ -140,7 +146,7 @@ class PantallaReserva(Screen):
     # Funcion general para enviar información al backend
     async def api_submit_action(self, estacionamiento_id: str, fecha_string: str, indices_seleccionados: list):
         if not indices_seleccionados:
-            return False
+            return False, "Selecciona al menos un bloque."
 
         # Selecciona el mas alto y menor para la reserva, solo una reserva a la vez
         inicio = min(indices_seleccionados)
@@ -164,7 +170,7 @@ class PantallaReserva(Screen):
             payload = {
                 "reservador": {
                     # Fallbacks si data no existe para los parametros, no deberia pasar idealmente, se podrian revisar en el cliente
-                    "nombre": self.data_usuario.get("nombre", "Guest User"),
+                    "nombre": self.data_usuario.get("nombre", "Invitado"),
                     "patente": self.data_usuario.get("patente", "XYZ-123"),
                     "email": self.data_usuario.get("email", "guest@mail.com")
                 },
@@ -173,12 +179,37 @@ class PantallaReserva(Screen):
             }
 
         # Cual sea la request, esperar el resultado, si es OK entonces funciono, si no, seguir pero mostrar eror
+        return await self._enviar("POST", url, payload)
+
+    async def _enviar(self, metodo: str, url: str, payload: dict):
         try:
             async with httpx.AsyncClient() as client:
-                response = await client.post(url, json=payload, timeout=5.0)
-                return response.status_code == 200
+                response = await client.request(metodo, url, json=payload, timeout=5.0)
+                if response.status_code == 200:
+                    #self.info_estacionamientos = self.fetch_estacionamientos_api(self.fecha_actual) #type: ignore
+                    return True, ""
+                try:
+                    return False, response.json().get("error", response.text)
+                except Exception:
+                    return False, response.text
         except Exception:
-            return False
+            return False, "No se pudo conectar con el servidor."
+
+    
+    async def api_cancelar_reserva(self, estacionamiento_id: int, fecha_string: str, indices_seleccionados: list):
+        if not indices_seleccionados:
+            return False, "Selecciona los bloques de tu reserva."
+        url = f"http://localhost:5000/estacionamientos/{fecha_string}/{estacionamiento_id}/reservar"
+        payload = {
+            "reservador": {
+                "nombre": self.data_usuario.get("nombre", ""),
+                "patente": self.data_usuario.get("patente", ""),
+                "email": self.data_usuario.get("email", "")
+            },
+            "inicio": min(indices_seleccionados),
+            "fin": max(indices_seleccionados)
+        }
+        return await self._enviar("DELETE", url, payload)
 
     # Convierte de E01 a 0 por ejemplo
     def convertir_estacionamiento_formato(self, lot_id: str) -> int:
@@ -192,6 +223,7 @@ class PantallaReserva(Screen):
         # Si se cambio la fecha
         if event.select.id == "date_picker":
             fecha_seleccionada = event.value
+            self.fecha_actual = fecha_seleccionada
             # Notificar al usuario que las fechas estan cargando
             self.app.notify(f"Cargando información para {fecha_seleccionada}...", title="Llamada API")
             
@@ -236,10 +268,13 @@ class PantallaReserva(Screen):
                     else:
                         estado = f"{tiempo_string}   [yellow]• Reservado[/yellow]"
                     
-                    deshabilitado = False if self.modo_usuario == "admin" else not disponible
+                    # El cliente también puede seleccionar bloques reservados para cancelar su reserva
+                    deshabilitado = False if self.modo_usuario == "admin" else est == Estado.BLOQUEADO
                     lista_select.add_option(Selection(estado, idx, disabled=deshabilitado))
                 
                 self.query_one("#action_btn", Button).disabled = False
+                if self.modo_usuario != "admin":
+                    self.query_one("#cancel_btn", Button).disabled = False
                 
     # Convertir bloque a string, esta version tiene AM y PM 
     def _string_tiempo(self, bloque: int) -> str:
@@ -264,6 +299,9 @@ class PantallaReserva(Screen):
     # Cuando se presiona un boton
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         # Si es el boton de salir, salir
+        estacionamiento_seleccionado_raw = self.query_one("#lot_picker", Select).value
+        fecha_seleccionada = self.query_one("#date_picker", Select).value
+        estacionamiento_seleccionado = self.convertir_estacionamiento_formato(estacionamiento_seleccionado_raw) # type: ignore
         if event.button.id == "logout_btn":
             # Eliminar sesion
             if ARCHIVO_SESION.exists():
@@ -273,21 +311,35 @@ class PantallaReserva(Screen):
             # Coleccionar toda la información necesaria
             lista_seleccion = self.query_one("#schedule_selection", SelectionList)
             indices = lista_seleccion.selected
-            estacionamiento_seleccionado = self.query_one("#lot_picker", Select).value
+            estacionamiento_seleccionado_raw = self.query_one("#lot_picker", Select).value
             fecha_seleccionada = self.query_one("#date_picker", Select).value
-            estacionamiento_seleccionado = self.convertir_estacionamiento_formato(estacionamiento_seleccionado) # type: ignore
-            exito = await self.api_submit_action(estacionamiento_seleccionado, fecha_seleccionada, indices) # type: ignore
+            estacionamiento_seleccionado = self.convertir_estacionamiento_formato(estacionamiento_seleccionado_raw) # type: ignore
+            exito, motivo = await self.api_submit_action(estacionamiento_seleccionado, fecha_seleccionada, indices) # type: ignore
 
             if exito:
                 inicio = min(indices) if indices else 0
                 fin = max(indices) if indices else 0
+                self.info_estacionamientos = await self.fetch_estacionamientos_api(fecha_seleccionada) # type: ignore
+                await self.on_select_changed(event=Select.Changed(self.query_one("#lot_picker", Select), estacionamiento_seleccionado_raw)) # type: ignore
                 # Notificar en la aplicación
                 if self.modo_usuario == "admin":
                     self.app.notify(f"Se marco el rango (inicio: {inicio}, fin: {fin}) exitosamente!", title="Exito!")
                 else:
-                    self.app.notify(f"Reservacion confirmada, Revisa tu correo! (inicio: {inicio}, fin: {fin})", title="Exito!")
+                    self.app.notify(f"Reserva confirmada: {self._string_tiempo(inicio).split(' - ')[0]} a {self._string_tiempo(fin).split(' - ')[1]}", title="Exito!")
             else:
-                self.app.notify("Error comunicando al servidoro.", severity="error", title="Error")
+                self.app.notify(motivo or "Error comunicando al servidor.", severity="error", title="Error")
+        elif event.button.id == "cancel_btn":  
+            indices = self.query_one("#schedule_selection", SelectionList).selected
+            estacionamiento = self.convertir_estacionamiento_formato(self.query_one("#lot_picker", Select).value) # type: ignore
+            fecha = self.query_one("#date_picker", Select).value
+            exito, motivo = await self.api_cancelar_reserva(estacionamiento, fecha, indices) # type: ignore
+            
+            if exito:
+                self.info_estacionamientos = await self.fetch_estacionamientos_api(fecha_seleccionada) # type: ignore
+                await self.on_select_changed(event=Select.Changed(self.query_one("#lot_picker", Select), estacionamiento_seleccionado_raw)) # type: ignore
+                self.app.notify("Reserva cancelada.", title="Exito!")
+            else:
+                self.app.notify(motivo, severity="error", title="Error")
 
 # Pantalla para login
 class PantallaLogin(Screen):
@@ -314,8 +366,8 @@ class PantallaLogin(Screen):
             if not usuario or not password:
                 self.app.notify("Rellena todos los espacios", severity="error")
                 return
-
-            user_data = {"usuario": usuario, "password": password}
+            
+            user_data = {"usuario": usuario, "password": password, "role": "admin"}
             exito = await self.verificar_credenciales(user_data)
             
             if exito:

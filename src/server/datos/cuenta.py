@@ -1,5 +1,8 @@
 from enum import  IntEnum
+import random
+import string
 from pydantic import BaseModel
+import qrcode
 # Enumeración para facilitar legibilidad y organización de codigo
 class Rol(IntEnum):
     OTRO = 1
@@ -21,3 +24,15 @@ class Cuenta(BaseModel):
         if self.password == password:
             return True
         return False
+    
+class CodigoReserva(BaseModel):
+    codigo: str 
+    fecha: str
+    inicio: int
+    fin: int
+    def generar_qr(self):
+        return qrcode.make(self.codigo)
+    
+def generar_codigo() -> str:
+    chars=string.ascii_uppercase + string.digits
+    return ''.join(random.choice(chars) for _ in range(6)) + ' ' + ''.join(random.choice(chars) for _ in range(6)) 
